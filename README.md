@@ -27,6 +27,8 @@ Untuk database yang sudah digunakan, jalankan [`database/migrations/2026-11-22-a
 
 Untuk target yang dipisah per platform, jalankan [`database/migrations/2026-11-22-add-platform-to-monthly-content-targets.sql`](./database/migrations/2026-11-22-add-platform-to-monthly-content-targets.sql). Target bulanan lama tetap tersimpan sebagai target semua platform.
 
+Untuk menyimpan penambahan manual followers dan tayangan per platform per bulan, jalankan [`database/migrations/2026-12-11-add-monthly-platform-metric-totals.sql`](./database/migrations/2026-12-11-add-monthly-platform-metric-totals.sql). Nilai dari penyimpanan total lama tidak disalin; ringkasan hanya memakai laporan dan angka tambahan pada bulan yang dipilih.
+
 Pendaftaran email dibuka dari halaman login. Akun dengan konfirmasi email aktif perlu memverifikasi alamatnya sebelum masuk.
 
 Jika pendaftaran menampilkan `email rate limit exceeded`, Supabase sedang membatasi pengiriman email karena terlalu banyak permintaan. Jangan mengulang pendaftaran berkali-kali; tunggu hingga batasnya pulih. Untuk pemakaian rutin, admin project perlu mengatur SMTP khusus di pengaturan Authentication Supabase. Batas ini tidak dapat dihilangkan hanya dengan perubahan pada aplikasi.

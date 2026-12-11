@@ -3,7 +3,6 @@
 import Image from "next/image";
 import Link from "next/link";
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ReactNode } from "react";
 import AuthGate from "@/components/AuthGate";
 import { createSupabaseBrowserClient } from "@/lib/supabase-client";
 
@@ -11,6 +10,9 @@ type Page = "reports" | "planner" | "ideas" | "settings";
 type RecordItem = Record<string, string | number | null | undefined> & { id: string | number };
 type IdeaColumn = "ideas" | "in_progress" | "ready_to_shoot" | "completed";
 type TargetPlatform = "all" | "instagram" | "tiktok" | "threads" | "youtube";
+type MetricName = "followers" | "tayangan";
+type PlatformMetricTotal = { followers: number; tayangan: number };
+type MetricAdjustment = { platform: string; metric: MetricName; month: string };
 type ModalState = { type: "report" | "schedule" | "idea"; item?: RecordItem; column?: IdeaColumn; date?: string } | null;
 type Collection = "reports" | "schedules" | "ideas";
 type InstagramConnection = {
@@ -38,6 +40,8 @@ const navigation: { id: Page; label: string; href: string; hint: string }[] = [
 ];
 
 const platforms = ["Instagram", "TikTok", "Threads", "YouTube"];
+const contentFormats = ["Single Post", "Carousel", "Video YouTube", "Video Reels"];
+const metricPlatforms = ["instagram", "tiktok", "threads", "youtube"];
 const targetPlatforms: { id: TargetPlatform; label: string }[] = [
   { id: "all", label: "Semua platform" },
   { id: "instagram", label: "Instagram" },
@@ -74,7 +78,7 @@ const emptySchedule = {
   title: "",
   description: "",
   platform: "Instagram",
-  tag: "Reels",
+  tag: "Video Reels",
   date: new Date().toISOString().slice(0, 10),
   time: "14:00",
   status: "scheduled",
@@ -86,28 +90,43 @@ function platformLabel(value: unknown) {
   return platformLabels[normalized] ?? normalized.charAt(0).toUpperCase() + normalized.slice(1);
 }
 
-function linkifyDescription(description: string): ReactNode {
-  const nodes: ReactNode[] = [];
-  const pattern = /https?:\/\/[^\s<>"']+/gi;
-  let previousIndex = 0;
-  let match: RegExpExecArray | null;
-
-  while ((match = pattern.exec(description)) !== null) {
-    const rawUrl = match[0];
-    const url = rawUrl.replace(/[.,!?;:)\]}]+$/g, "");
-    const start = match.index;
-    if (start > previousIndex) nodes.push(description.slice(previousIndex, start));
-    if (url) {
-      nodes.push(<a key={start} href={url} target="_blank" rel="noopener noreferrer">{url}</a>);
-      if (url.length < rawUrl.length) nodes.push(rawUrl.slice(url.length));
-    } else {
-      nodes.push(rawUrl);
+function parsePlatformMetricTotals(value: unknown): Record<string, PlatformMetricTotal> {
+  if (!Array.isArray(value)) throw new Error("Format ringkasan platform dari server tidak valid.");
+  const totals: Record<string, PlatformMetricTotal> = {};
+  for (const item of value) {
+    if (!isObjectRecord(item) || typeof item.platform !== "string") {
+      throw new Error("Format ringkasan platform dari server tidak valid.");
     }
-    previousIndex = start + rawUrl.length;
+    const platform = item.platform.toLowerCase();
+    const followers = Number(item.followers);
+    const tayangan = Number(item.tayangan);
+    if (
+      !metricPlatforms.includes(platform)
+      || !Number.isSafeInteger(followers)
+      || followers < 0
+      || !Number.isSafeInteger(tayangan)
+      || tayangan < 0
+    ) {
+      throw new Error("Nilai ringkasan platform dari server tidak valid.");
+    }
+    totals[platform] = { followers, tayangan };
   }
+  return totals;
+}
 
-  if (previousIndex < description.length) nodes.push(description.slice(previousIndex));
-  return nodes;
+function parseIdeaDescription(description: string) {
+  const links: string[] = [];
+  const pattern = /(?:https?:\/\/|www\.)[^\s<>"']+|(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+[a-z]{2,}(?:\/[^\s<>"']*)?/gi;
+  const text = description
+    .replace(pattern, (rawUrl, start: number) => {
+      const url = rawUrl.replace(/[.,!?;:)\]}]+$/g, "");
+      if (!url || (!/^https?:\/\//i.test(url) && description[start - 1] === "@")) return rawUrl;
+      links.push(/^https?:\/\//i.test(url) ? url : `https://${url}`);
+      return rawUrl.slice(url.length);
+    })
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+([.,!?;:)\]}])/g, "$1");
+  return { text, links };
 }
 
 function formatNumber(value: unknown) {
@@ -377,6 +396,7 @@ export default function Workspace({ page }: { page: Page }) {
   const [reports, setReports] = useState<RecordItem[]>([]);
   const [schedules, setSchedules] = useState<RecordItem[]>([]);
   const [ideas, setIdeas] = useState<RecordItem[]>([]);
+  const [monthlyPlatformMetricTotals, setMonthlyPlatformMetricTotals] = useState<Record<string, Record<string, PlatformMetricTotal>>>({});
   const [goalMonth, setGoalMonth] = useState(() => dateKey(new Date()).slice(0, 7));
   const [goalPlatform, setGoalPlatform] = useState<TargetPlatform>("all");
   const [monthlyTarget, setMonthlyTarget] = useState<number | null>(null);
@@ -387,8 +407,10 @@ export default function Workspace({ page }: { page: Page }) {
   const [busy, setBusy] = useState(false);
   const [syncingData, setSyncingData] = useState(false);
   const [error, setError] = useState("");
+  const [platformMetricError, setPlatformMetricError] = useState("");
   const [notice, setNotice] = useState("");
   const [modal, setModal] = useState<ModalState>(null);
+  const [metricAdjustment, setMetricAdjustment] = useState<MetricAdjustment | null>(null);
   const [confirmation, setConfirmation] = useState<ConfirmationState>(null);
   const [printReport, setPrintReport] = useState<RecordItem | null>(null);
   const [printAllOpen, setPrintAllOpen] = useState(false);
@@ -421,6 +443,9 @@ export default function Workspace({ page }: { page: Page }) {
       setReports([]);
       setSchedules([]);
       setIdeas([]);
+      setMonthlyPlatformMetricTotals({});
+      setMetricAdjustment(null);
+      setPlatformMetricError("");
       monthlyCountSnapshot.current = null;
       monthlyGoalReached.current = false;
       setMonthlyTarget(null);
@@ -507,6 +532,27 @@ export default function Workspace({ page }: { page: Page }) {
       if (isObjectRecord(targetData.targets)) {
         setMonthlyTargets(targetData.targets as Record<string, number>);
       }
+      try {
+        const metricResponse = await fetch(`/api/platform-metrics?month=${encodeURIComponent(goalMonth)}`, {
+          cache: "no-store",
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        const metricPayload = await readApiResponse(metricResponse, "Metrik tambahan tidak dapat dimuat.");
+        if (activeToken.current !== accessToken) return false;
+        const metricData = metricPayload.data;
+        if (!isObjectRecord(metricData) || metricData.month !== goalMonth) {
+          throw new Error("Format ringkasan platform dari server tidak valid.");
+        }
+        setMonthlyPlatformMetricTotals((current) => ({
+          ...current,
+          [goalMonth]: parsePlatformMetricTotals(metricData.totals),
+        }));
+        setPlatformMetricError("");
+      } catch (metricLoadError) {
+        if (activeToken.current !== accessToken) return false;
+        const detail = metricLoadError instanceof Error ? ` Detail: ${metricLoadError.message}` : "";
+        setPlatformMetricError(`Data laporan berhasil dimuat, tetapi angka tambahan belum tersedia. Pastikan migrasi platform metrics sudah dijalankan.${detail}`);
+      }
       return true;
     } catch (loadError) {
       if (activeToken.current !== accessToken) return false;
@@ -564,6 +610,24 @@ export default function Workspace({ page }: { page: Page }) {
       await callApi("/api/monthly-target", "PUT", { month: goalMonth, platform: goalPlatform, targetCount });
       await loadData();
       setActionNotice("Target bulanan berhasil disimpan.");
+    });
+  };
+
+  const savePlatformMetricAdjustment = async (amount: number) => {
+    if (!metricAdjustment) return;
+    const adjustment = metricAdjustment;
+    await runAction(async () => {
+      await callApi("/api/platform-metrics", "POST", {
+        platform: adjustment.platform,
+        metric: adjustment.metric,
+        amount,
+        month: adjustment.month,
+      });
+      setMetricAdjustment(null);
+      if (await loadData()) {
+        const metricLabel = adjustment.metric === "followers" ? "followers" : "tayangan";
+        setActionNotice(`${formatNumber(amount)} ${metricLabel} berhasil ditambahkan ke ${platformLabel(adjustment.platform)}.`);
+      }
     });
   };
 
@@ -803,11 +867,17 @@ export default function Workspace({ page }: { page: Page }) {
   const insightReports = platformFilter === "Semua platform"
     ? reports
     : reports.filter((report) => platformLabel(report.platform) === platformFilter);
-  const totalFollowers = insightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.followers ?? "").replace(/[^\d.-]/g, "")) || 0), 0);
-  const totalViews = insightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.tayangan ?? "").replace(/[^\d.-]/g, "")) || 0), 0);
-  const totalReach = insightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.jangkauan ?? "").replace(/[^\d.-]/g, "")) || 0), 0);
-  const averageEngagement = insightReports.length
-    ? insightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.engagement ?? "").replace(/[^\d.-]/g, "")) || 0), 0) / insightReports.length
+  const monthlyInsightReports = insightReports.filter((report) =>
+    String(report.date ?? "").slice(0, 7) === goalMonth,
+  );
+  const selectedMetricTotals = monthlyPlatformMetricTotals[goalMonth]?.[platformFilter.toLowerCase()] ?? { followers: 0, tayangan: 0 };
+  const totalFollowers = monthlyInsightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.followers ?? "").replace(/[^\d.-]/g, "")) || 0), 0)
+    + (platformFilter === "Semua platform" ? 0 : selectedMetricTotals.followers);
+  const totalViews = monthlyInsightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.tayangan ?? "").replace(/[^\d.-]/g, "")) || 0), 0)
+    + (platformFilter === "Semua platform" ? 0 : selectedMetricTotals.tayangan);
+  const totalReach = monthlyInsightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.jangkauan ?? "").replace(/[^\d.-]/g, "")) || 0), 0);
+  const averageEngagement = monthlyInsightReports.length
+    ? monthlyInsightReports.reduce((sum, report) => sum + (Number.parseFloat(String(report.engagement ?? "").replace(/[^\d.-]/g, "")) || 0), 0) / monthlyInsightReports.length
     : 0;
   const saveSettings = (event: FormEvent<HTMLFormElement>, profileImage: string) => {
     event.preventDefault();
@@ -901,6 +971,7 @@ export default function Workspace({ page }: { page: Page }) {
               totalViews={totalViews}
               totalReach={totalReach}
               averageEngagement={averageEngagement}
+              platformMetricError={platformMetricError}
               accessToken={accessToken}
               period={period}
               setPeriod={setPeriod}
@@ -911,6 +982,7 @@ export default function Workspace({ page }: { page: Page }) {
               setQuery={setQuery}
               platformFilter={platformFilter}
               setPlatformFilter={handlePlatformFilterChange}
+              openMetricAdjustment={(metric) => setMetricAdjustment({ platform: platformFilter.toLowerCase(), metric, month: goalMonth })}
               busy={busy}
               syncingData={syncingData}
               syncData={syncData}
@@ -1006,6 +1078,16 @@ export default function Workspace({ page }: { page: Page }) {
           onClose={() => setPrintPlannerOpen(false)}
         />
       )}
+      {metricAdjustment && (
+        <MetricAdjustmentModal
+          platform={metricAdjustment.platform}
+          metric={metricAdjustment.metric}
+          month={metricAdjustment.month}
+          busy={busy}
+          onClose={() => setMetricAdjustment(null)}
+          onSave={savePlatformMetricAdjustment}
+        />
+      )}
       {confirmation && (
         <ConfirmationDialog
           confirmation={confirmation}
@@ -1047,6 +1129,7 @@ function ReportsPage(props: {
   totalViews: number;
   totalReach: number;
   averageEngagement: number;
+  platformMetricError: string;
   accessToken: string;
   period: string;
   setPeriod: (period: string) => void;
@@ -1057,6 +1140,7 @@ function ReportsPage(props: {
   setQuery: (query: string) => void;
   platformFilter: string;
   setPlatformFilter: (platform: string) => void;
+  openMetricAdjustment: (metric: MetricName) => void;
   busy: boolean;
   syncingData: boolean;
   syncData: () => void;
@@ -1071,6 +1155,9 @@ function ReportsPage(props: {
   const visiblePlatforms = props.platformFilter === "Semua platform" ? platforms : [props.platformFilter];
   const monthLabel = new Intl.DateTimeFormat("id-ID", { month: "long", year: "numeric" })
     .format(new Date(`${props.goalMonth}-01T00:00:00`));
+  const monthReports = props.allReports.filter((report) =>
+    String(report.date ?? "").slice(0, 7) === props.goalMonth,
+  );
 
   const monthlyPlatformCounts = visiblePlatforms.map((platform) => {
     const key = platform.toLowerCase();
@@ -1145,10 +1232,10 @@ function ReportsPage(props: {
           aria-pressed={props.platformFilter === "Semua platform"}
           onClick={() => setPlatformFilter("Semua platform")}
         >
-          Semua platform <span className="platform-filter-count">{props.allReports.length}</span>
+          Semua platform <span className="platform-filter-count">{monthReports.length}</span>
         </button>
         {platforms.map((platform) => {
-          const count = props.allReports.filter((report) => platformLabel(report.platform) === platform).length;
+          const count = monthReports.filter((report) => platformLabel(report.platform) === platform).length;
           return (
             <button
               type="button"
@@ -1168,8 +1255,8 @@ function ReportsPage(props: {
       <div className={`metric-grid ${props.platformFilter === "Semua platform" ? "metric-grid-single" : ""}`}>
         <MetricCard
           label="Total konten"
-          value={formatNumber(props.insightReports.length)}
-          detail={props.platformFilter === "Semua platform" ? "laporan tersimpan" : `konten ${props.platformFilter}`}
+          value={formatNumber(totalMonthReports)}
+          detail={props.platformFilter === "Semua platform" ? `laporan ${monthLabel}` : `${props.platformFilter} · ${monthLabel}`}
           tone="purple"
           icon="layers"
         />
@@ -1178,16 +1265,18 @@ function ReportsPage(props: {
             <MetricCard
               label="Total followers"
               value={formatNumber(props.totalFollowers)}
-              detail={`followers ${props.platformFilter}`}
+              detail={`followers ${props.platformFilter} · ${monthLabel}`}
               tone="blue"
               icon="users"
+              onAdd={props.platformMetricError ? undefined : () => props.openMetricAdjustment("followers")}
             />
             <MetricCard
               label="Total tayangan"
               value={formatNumber(props.totalViews)}
-              detail={`tayangan ${props.platformFilter}`}
+              detail={`tayangan ${props.platformFilter} · ${monthLabel}`}
               tone="peach"
               icon="eye"
+              onAdd={props.platformMetricError ? undefined : () => props.openMetricAdjustment("tayangan")}
             />
           </>
         )}
@@ -1469,8 +1558,70 @@ function MonthlyTargetPanel({
   );
 }
 
-function MetricCard({ label, value, detail, tone, icon }: { label: string; value: string; detail: string; tone: string; icon: string }) {
-  return <article className={`metric-card tone-${tone}`}><div className="metric-top"><span>{label}</span><span className="metric-icon"><Icon name={icon} /></span></div><strong className="metric-value">{value}</strong><span className="metric-detail">{detail}</span><span className="metric-decoration" /></article>;
+function MetricCard({ label, value, detail, tone, icon, onAdd }: { label: string; value: string; detail: string; tone: string; icon: string; onAdd?: () => void }) {
+  return (
+    <article className={`metric-card tone-${tone}`}>
+      <div className="metric-top"><span>{label}</span><span className="metric-icon"><Icon name={icon} /></span></div>
+      <strong className="metric-value">{value}</strong>
+      <div className="metric-card-footer">
+        <span className="metric-detail">{detail}</span>
+        {onAdd && <button className="metric-add-button" type="button" onClick={onAdd}><Icon name="plus" /> Tambah angka</button>}
+      </div>
+      <span className="metric-decoration" />
+    </article>
+  );
+}
+
+function MetricAdjustmentModal({
+  platform,
+  metric,
+  month,
+  busy,
+  onClose,
+  onSave,
+}: {
+  platform: string;
+  metric: MetricName;
+  month: string;
+  busy: boolean;
+  onClose: () => void;
+  onSave: (amount: number) => void;
+}) {
+  const metricLabel = metric === "followers" ? "followers" : "tayangan";
+  const title = metric === "followers" ? "Tambah Followers" : "Tambah Total Tayangan";
+  const monthLabel = new Intl.DateTimeFormat("id-ID", { month: "long", year: "numeric" })
+    .format(new Date(`${month}-01T00:00:00`));
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const rawAmount = new FormData(event.currentTarget).get("amount");
+    if (typeof rawAmount !== "string") return;
+    onSave(Number(rawAmount));
+  };
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="metric-adjustment-title">
+        <div className="modal-heading">
+          <div>
+            <p className="eyebrow">{platformLabel(platform)} · {monthLabel}</p>
+            <h2 id="metric-adjustment-title">{title}</h2>
+          </div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Tutup"><Icon name="close" /></button>
+        </div>
+        <form className="modal-form" onSubmit={submit}>
+          <p className="muted-copy">Tambahan {metricLabel} {platformLabel(platform)} akan tercatat untuk {monthLabel} saja.</p>
+          <label className="field">
+            <span>Jumlah tambahan</span>
+            <input autoFocus required type="number" inputMode="numeric" min="1" max="2147483647" step="1" name="amount" placeholder="Masukkan angka" />
+          </label>
+          <div className="modal-footer">
+            <button type="button" className="button button-quiet" onClick={onClose} disabled={busy}>Batal</button>
+            <button type="submit" className="button button-primary" disabled={busy}>{busy ? "Menyimpan..." : "Tambah"} <Icon name="plus" /></button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
 }
 
 function PlannerPage(props: {
@@ -1564,6 +1715,13 @@ function PlannerPage(props: {
     return day;
   });
   const monthLabel = new Intl.DateTimeFormat("id-ID", { month: "long", year: "numeric" }).format(props.date);
+  const displayedMonth = dateKey(new Date(props.date.getFullYear(), props.date.getMonth(), 1)).slice(0, 7);
+  const monthlySchedules = props.schedules.filter((schedule) => String(schedule.date ?? "").slice(0, 7) === displayedMonth);
+  const calendarCountSchedules = props.view === "list" ? props.schedules : monthlySchedules;
+  const summarySchedules = props.view === "list"
+    ? filteredSchedules
+    : filteredSchedules.filter((schedule) => String(schedule.date ?? "").slice(0, 7) === displayedMonth);
+  const summaryUpcomingSchedules = summarySchedules.filter((schedule) => schedule.status === "scheduled");
   const daysLabel = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
   const moveDate = (direction: number) => {
     const next = new Date(props.date);
@@ -1590,8 +1748,8 @@ function PlannerPage(props: {
         <div className="heading-actions"><button className="button button-quiet" type="button" onClick={props.printPlanner} title="Cetak Kalender & Jadwal Konten PDF"><Icon name="print" /> Cetak Kalender</button><button className="button button-primary" type="button" onClick={() => props.openModal()}><Icon name="plus" /> Buat jadwal</button></div>
       } />
       <div className="planner-summary">
-        <div className="planner-summary-copy"><span className="summary-icon"><Icon name="calendar" /></span><span><strong>{filteredSchedules.length} konten direncanakan</strong><small>{platformFilter === "Semua platform" ? "Di semua platform sosial media" : `Di ${platformFilter}`}</small></span></div>
-        <div className="summary-separator" /><div className="planner-summary-copy"><span className="summary-icon summary-icon-peach"><Icon name="clock" /></span><span><strong>{upcomingSchedules.length} menunggu publikasi</strong><small>Selesaikan dan catat performanya</small></span></div>
+        <div className="planner-summary-copy"><span className="summary-icon"><Icon name="calendar" /></span><span><strong>{summarySchedules.length} konten direncanakan</strong><small>{props.view === "list" ? (platformFilter === "Semua platform" ? "Di semua platform sosial media" : `Di ${platformFilter}`) : `${monthLabel} · ${platformFilter === "Semua platform" ? "Di semua platform sosial media" : `Di ${platformFilter}`}`}</small></span></div>
+        <div className="summary-separator" /><div className="planner-summary-copy"><span className="summary-icon summary-icon-peach"><Icon name="clock" /></span><span><strong>{summaryUpcomingSchedules.length} menunggu publikasi</strong><small>{props.view === "list" ? "Selesaikan dan catat performanya" : `Untuk ${monthLabel}`}</small></span></div>
         <Link href="/laporan-sosmed" className="button button-outline summary-link">Lihat laporan <Icon name="arrow" /></Link>
       </div>
       <section className="panel calendar-panel">
@@ -1600,10 +1758,10 @@ function PlannerPage(props: {
         </div>
         <div className="platform-filter-bar" role="group" aria-label="Filter jadwal berdasarkan platform">
           <button type="button" className={`platform-filter-chip ${platformFilter === "Semua platform" ? "selected" : ""}`} aria-pressed={platformFilter === "Semua platform"} onClick={() => changePlatformFilter("Semua platform")}>
-            Semua platform <span className="platform-filter-count">{props.schedules.length}</span>
+            Semua platform <span className="platform-filter-count">{calendarCountSchedules.length}</span>
           </button>
           {platforms.map((platform) => {
-            const count = props.schedules.filter((schedule) => platformLabel(schedule.platform) === platform).length;
+            const count = calendarCountSchedules.filter((schedule) => platformLabel(schedule.platform) === platform).length;
             return (
               <button
                 type="button"
@@ -1719,6 +1877,8 @@ function IdeasPage(props: {
   sendToPlanner: (item: RecordItem) => void;
   sync: (item: RecordItem) => void;
 }) {
+  const [selectedIdea, setSelectedIdea] = useState<RecordItem | null>(null);
+
   return (
     <>
       <PageHeading eyebrow="TANGKAP SEMUA INSPIRASI" title="Ide Konten" description="Papan kecil untuk ide-ide besar. Kembangkan, jadwalkan, dan wujudkan." action={<button className="button button-primary" type="button" onClick={() => props.openModal()}><Icon name="plus" /> Tambah ide</button>} />
@@ -1727,22 +1887,90 @@ function IdeasPage(props: {
         const items = props.ideas.filter((idea) => idea.column === column.id);
         return <section className={`kanban-column column-${column.color}`} key={column.id}>
           <div className="kanban-column-heading"><span className={`column-dot dot-${column.color}`} /><h2>{column.label}</h2><span className="count-pill">{items.length}</span><button type="button" title={`Tambah di ${column.label}`} onClick={() => props.openModal(undefined, column.id)}>+</button></div>
-          <div className="idea-stack">{items.length === 0 ? <button className="empty-column" type="button" onClick={() => props.openModal(undefined, column.id)}>Belum ada ide di sini <span>+ Tambahkan</span></button> : items.map((idea) => <article className="idea-card" key={idea.id}>
-            <div className="idea-card-top"><span className={platformClass(idea.platform)}><PlatformIcon platform={platformLabel(idea.platform)} />{platformLabel(idea.platform)}</span><button type="button" className="idea-edit" onClick={() => props.openModal(idea)} aria-label="Edit ide"><Icon name="edit" /></button></div>
-            <h3>{idea.title}</h3><p>{idea.description ? linkifyDescription(String(idea.description)) : "Tambahkan catatan untuk mengembangkan ide ini."}</p>
-            <div className="idea-card-meta"><span>{idea.category || "General"}</span>{idea.scheduled_note && <span><Icon name="calendar" /> Terjadwal</span>}</div>
-            <div className="idea-card-actions">
-              <select aria-label={`Pindahkan ide ${idea.title}`} value={String(idea.column)} onChange={(event) => props.move(idea, event.target.value as IdeaColumn)} disabled={props.busy}>
-                {columns.map((option) => <option key={option.id} value={option.id}>Pindah: {option.label}</option>)}
-              </select>
-              <button type="button" title="Kirim ke planner" onClick={() => props.sendToPlanner(idea)} disabled={props.busy}><Icon name="calendar" /></button>
-              <button type="button" title="Buat laporan" onClick={() => props.sync(idea)} disabled={props.busy}><Icon name="chart" /></button>
-              <button type="button" title="Hapus ide" onClick={() => props.deleteItem(idea)} disabled={props.busy}><Icon name="trash" /></button>
-            </div>
-          </article>)}</div>
+          <div className="idea-stack">{items.length === 0 ? <button className="empty-column" type="button" onClick={() => props.openModal(undefined, column.id)}>Belum ada ide di sini <span>+ Tambahkan</span></button> : items.map((idea) => {
+            const description = String(idea.description ?? "");
+            const parsedDescription = parseIdeaDescription(description);
+            return <article className="idea-card" key={idea.id}>
+              <div className="idea-card-top"><span className={platformClass(idea.platform)}><PlatformIcon platform={platformLabel(idea.platform)} />{platformLabel(idea.platform)}</span><button type="button" className="idea-edit" onClick={() => props.openModal(idea)} aria-label="Edit ide"><Icon name="edit" /></button></div>
+              <button className="idea-card-view" type="button" onClick={() => setSelectedIdea(idea)} aria-label={`Lihat detail ide ${idea.title}`}>
+                <h3 title={String(idea.title)}>{idea.title}</h3>
+                {parsedDescription.text.trim() ? <p title={description}>{parsedDescription.text}</p> : !parsedDescription.links.length && <p>Tambahkan catatan untuk mengembangkan ide ini.</p>}
+                <span className="idea-card-view-hint">Lihat detail</span>
+              </button>
+              {parsedDescription.links.length > 0 && (
+                <div className="idea-card-links">
+                  {parsedDescription.links.map((url, index) => (
+                    <a key={`${url}-${index}`} href={url} title={url} target="_blank" rel="noopener noreferrer">
+                      Buka tautan{parsedDescription.links.length > 1 ? ` ${index + 1}` : ""}
+                    </a>
+                  ))}
+                </div>
+              )}
+              <div className="idea-card-meta"><span>{idea.category || "General"}</span>{idea.scheduled_note && <span><Icon name="calendar" /> Terjadwal</span>}</div>
+              <div className="idea-card-actions">
+                <select aria-label={`Pindahkan ide ${idea.title}`} value={String(idea.column)} onChange={(event) => props.move(idea, event.target.value as IdeaColumn)} disabled={props.busy}>
+                  {columns.map((option) => <option key={option.id} value={option.id}>Pindah: {option.label}</option>)}
+                </select>
+                <button type="button" title="Kirim ke planner" onClick={() => props.sendToPlanner(idea)} disabled={props.busy}><Icon name="calendar" /></button>
+                <button type="button" title="Buat laporan" onClick={() => props.sync(idea)} disabled={props.busy}><Icon name="chart" /></button>
+                <button type="button" title="Hapus ide" onClick={() => props.deleteItem(idea)} disabled={props.busy}><Icon name="trash" /></button>
+              </div>
+            </article>;
+          })}</div>
         </section>;
       })}</div>
+      {selectedIdea && (
+        <IdeaDetailModal
+          idea={selectedIdea}
+          onClose={() => setSelectedIdea(null)}
+          onEdit={() => {
+            props.openModal(selectedIdea);
+            setSelectedIdea(null);
+          }}
+        />
+      )}
     </>
+  );
+}
+
+function IdeaDetailModal({ idea, onClose, onEdit }: { idea: RecordItem; onClose: () => void; onEdit: () => void }) {
+  const description = String(idea.description ?? "");
+  const parsedDescription = parseIdeaDescription(description);
+  const statusLabel = columns.find((column) => column.id === String(idea.column))?.label ?? "Ide";
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="modal-card idea-detail-card" role="dialog" aria-modal="true" aria-labelledby="idea-detail-title">
+        <div className="modal-heading">
+          <div>
+            <p className="eyebrow">DETAIL IDE KONTEN</p>
+            <h2 id="idea-detail-title">{idea.title}</h2>
+          </div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Tutup"><Icon name="close" /></button>
+        </div>
+        <div className="idea-detail-meta">
+          <span className={platformClass(idea.platform)}><PlatformIcon platform={platformLabel(idea.platform)} />{platformLabel(idea.platform)}</span>
+          <span>{idea.category || "General"}</span>
+          <span>{statusLabel}</span>
+        </div>
+        <div className="idea-detail-description">
+          {parsedDescription.text.trim() ? parsedDescription.text : "Belum ada deskripsi untuk ide ini."}
+        </div>
+        {parsedDescription.links.length > 0 && (
+          <div className="idea-detail-links">
+            {parsedDescription.links.map((url, index) => (
+              <a key={`${url}-${index}`} href={url} target="_blank" rel="noopener noreferrer">
+                {url}
+              </a>
+            ))}
+          </div>
+        )}
+        <div className="modal-footer">
+          <button type="button" className="button button-quiet" onClick={onClose}>Tutup</button>
+          <button type="button" className="button button-primary" onClick={onEdit}><Icon name="edit" /> Edit ide</button>
+        </div>
+      </section>
+    </div>
   );
 }
 
@@ -2028,12 +2256,22 @@ function RecordModal({ modal, busy, onClose, onSubmit, onPrint }: { modal: Exclu
   const title = modal.type === "report" ? "laporan" : modal.type === "schedule" ? "jadwal" : "ide";
   const initial: Record<string, string> = modal.type === "report" ? emptyReport : modal.type === "schedule" ? emptySchedule : emptyIdea;
   const value = (key: string) => item?.[key] == null ? "" : String(item[key]);
+  const formatValue = value("tag") || initial.tag;
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div className="modal-heading"><div><p className="eyebrow">{item ? "PERBARUI DATA" : "TAMBAH KE WORKSPACE"}</p><h2 id="modal-title">{item ? "Edit" : "Tambah"} {title}</h2></div><button className="icon-button" type="button" onClick={onClose} aria-label="Tutup"><Icon name="close" /></button></div>
     <form className="modal-form" onSubmit={onSubmit}>
       <label className="field field-wide"><span>Judul</span><input autoFocus required maxLength={255} name="title" defaultValue={value("title") || initial.title} placeholder="Tulis judul konten..." /></label>
       <div className="field-grid"><label className="field"><span>Platform</span><select name="platform" defaultValue={value("platform") ? platformLabel(value("platform")) : initial.platform}>{platforms.map((platform) => <option key={platform}>{platform}</option>)}</select></label>
-        {modal.type !== "idea" && <label className="field"><span>Tag / format</span><input name="tag" defaultValue={value("tag") || initial.tag} placeholder="Contoh: Reels" /></label>}
+        {modal.type !== "idea" && <label className="field"><span>{modal.type === "schedule" ? "Format konten" : "Tag / format"}</span>
+          {modal.type === "schedule" ? (
+            <select name="tag" defaultValue={formatValue}>
+              {contentFormats.map((format) => <option key={format}>{format}</option>)}
+              {!contentFormats.includes(formatValue) && <option value={formatValue}>{formatValue} (tersimpan)</option>}
+            </select>
+          ) : (
+            <input name="tag" defaultValue={formatValue} placeholder="Contoh: Reels" />
+          )}
+        </label>}
         {modal.type === "idea" && <label className="field"><span>Kategori</span><input name="category" defaultValue={value("category")} placeholder="Contoh: Edukasi" /></label>}
       </div>
       {modal.type === "report" && (
